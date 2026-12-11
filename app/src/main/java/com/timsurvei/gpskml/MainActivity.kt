@@ -324,6 +324,8 @@ fun GpsTaggingKmlScreen() {
                     }
                     val accText = if (loc.hasAccuracy()) String.format(Locale.US, "±%.1f m", loc.accuracy) else "-"
                     Toast.makeText(context, "Posisi diperbarui (Akurasi $accText)", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Belum ada posisi GPS terbaru. Coba lagi di area terbuka.", Toast.LENGTH_SHORT).show()
                 }
                 isRefreshingGps = false
             }
