@@ -156,6 +156,7 @@ fun GpsTaggingKmlScreen() {
     var totalPathMeters by remember { mutableStateOf(0.0) }
 
     val trackPoints = remember { mutableStateListOf<TrackPoint>() }
+    val trackSegments = remember { mutableStateListOf<List<TrackPoint>>() }
     val taggedPoints = remember { mutableStateListOf<TaggedPoint>() }
 
     var hasLocationPermission by remember {
@@ -200,13 +201,19 @@ fun GpsTaggingKmlScreen() {
         val alt = if (loc.hasAltitude()) loc.altitude else 0.0
         val prev = lastTrackLocation
         if (prev == null) {
-            trackPoints.add(TrackPoint(loc.latitude, loc.longitude, alt))
+            val point = TrackPoint(loc.latitude, loc.longitude, alt)
+            trackPoints.add(point)
+            trackSegments.add(listOf(point))
             lastTrackLocation = loc
         } else {
             val dist = loc.distanceTo(prev).toDouble()
             if (dist in minMeters..150.0) {
                 totalPathMeters += dist
-                trackPoints.add(TrackPoint(loc.latitude, loc.longitude, alt))
+                val point = TrackPoint(loc.latitude, loc.longitude, alt)
+                trackPoints.add(point)
+                val lastIndex = trackSegments.lastIndex
+                if (lastIndex >= 0) trackSegments[lastIndex] = trackSegments[lastIndex] + point
+                else trackSegments.add(listOf(point))
                 lastTrackLocation = loc
             }
         }
@@ -433,6 +440,7 @@ fun GpsTaggingKmlScreen() {
     fun clearSessionData() {
         taggedPoints.clear()
         trackPoints.clear()
+        trackSegments.clear()
         lastTrackLocation = null
         totalPathMeters = 0.0
         isLineLocked = false
@@ -469,7 +477,7 @@ fun GpsTaggingKmlScreen() {
         val kmlContent = buildKml22(
             title = safeBase,
             taggedPoints = taggedPoints.toList(),
-            trackPoints = trackPoints.toList()
+            trackSegments = trackSegments.toList()
         )
 
         val saved = saveKmlToDownloads(context, fileName, kmlContent)
@@ -527,7 +535,11 @@ fun GpsTaggingKmlScreen() {
                     Button(
                         onClick = {
                             clearInputFocusAndKeyboard()
-                            if (canOperate) isLineLocked = !isLineLocked
+                            if (canOperate) {
+                                isLineLocked = !isLineLocked
+                                // Force a new path segment after unlocking so the paused movement is never connected.
+                                lastTrackLocation = null
+                            }
                         },
                         enabled = canOperate,
                         colors = ButtonDefaults.buttonColors(
@@ -1072,7 +1084,7 @@ private fun categoryStyleId(category: String): String {
 private fun buildKml22(
     title: String,
     taggedPoints: List<TaggedPoint>,
-    trackPoints: List<TrackPoint>
+    trackSegments: List<List<TrackPoint>>
 ): String {
     val safeTitle = escapeXml(title)
 
@@ -1102,32 +1114,29 @@ private fun buildKml22(
         }
     }.trim()
 
-    val validTrackPoints = trackPoints.filter {
-        !(it.latitude == 0.0 && it.longitude == 0.0)
-    }
-
-    val lineCoords = validTrackPoints.joinToString(" ") { pt ->
-        "${pt.longitude},${pt.latitude},${pt.altitude}"
-    }
-
-    val trackPlacemark = if (validTrackPoints.size >= 2) {
+    val trackPlacemarks = trackSegments.mapIndexedNotNull { index, segment ->
+        val validPoints = segment.filter {
+            !(it.latitude == 0.0 && it.longitude == 0.0)
+        }
+        if (validPoints.size < 2) return@mapIndexedNotNull null
+        val coordinates = validPoints.joinToString(" ") { pt ->
+            "${pt.longitude},${pt.latitude},${pt.altitude}"
+        }
         """
         <Placemark>
-          <name>Jalur $safeTitle</name>
+          <name>Jalur $safeTitle - Segmen ${index + 1}</name>
           <styleUrl>#trackLine</styleUrl>
           <LineString>
             <tessellate>1</tessellate>
-            <coordinates>$lineCoords</coordinates>
+            <coordinates>$coordinates</coordinates>
           </LineString>
         </Placemark>
         """.trimIndent()
-    } else {
-        ""
-    }
+    }.joinToString("\n")
 
     val bodyContent = listOfNotNull(
         tagPlacemarks.takeIf { it.isNotEmpty() },
-        trackPlacemark.takeIf { it.isNotEmpty() }
+        trackPlacemarks.takeIf { it.isNotEmpty() }
     ).joinToString("\n")
 
     return """<?xml version="1.0" encoding="UTF-8"?>
