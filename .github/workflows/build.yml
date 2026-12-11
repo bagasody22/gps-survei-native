@@ -2,7 +2,7 @@ name: Build Native APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "fix/gps-location-validation" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
