@@ -139,6 +139,8 @@ fun GpsTaggingKmlScreen() {
     var isSavingKml by remember { mutableStateOf(false) }
     var isTaggingPressed by remember { mutableStateOf(false) }
     var showSavedBadge by remember { mutableStateOf(false) }
+    var pendingKmlFileName by remember { mutableStateOf<String?>(null) }
+    var pendingKmlContent by remember { mutableStateOf<String?>(null) }
 
     var kmlFileName by remember { mutableStateOf("") }
     var tagName by remember { mutableStateOf("") }
@@ -353,6 +355,33 @@ fun GpsTaggingKmlScreen() {
         }
     }
 
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val fileName = pendingKmlFileName
+        val content = pendingKmlContent
+        pendingKmlFileName = null
+        pendingKmlContent = null
+        if (granted && fileName != null && content != null) {
+            val saved = saveKmlToDownloads(context, fileName, content)
+            if (saved) {
+                taggedPoints.clear()
+                trackPoints.clear()
+                trackSegments.clear()
+                lastTrackLocation = null
+                totalPathMeters = 0.0
+                isLineLocked = false
+                showSavedBadge = true
+                Toast.makeText(context, "Tersimpan di Download/$fileName", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(context, "Gagal menyimpan file KML", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(context, "Izin penyimpanan diperlukan untuk menyimpan KML di Android 6–9", Toast.LENGTH_LONG).show()
+        }
+        isSavingKml = false
+    }
+
     fun buildAutoTagName(category: String): String {
         val countInCategory = taggedPoints.count { it.category.equals(category, ignoreCase = true) } + 1
         return "$category $countInCategory"
@@ -558,6 +587,15 @@ fun GpsTaggingKmlScreen() {
             taggedPoints = taggedPoints.toList(),
             trackSegments = trackSegments.toList()
         )
+
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.M until Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingKmlFileName = fileName
+            pendingKmlContent = kmlContent
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
 
         val saved = saveKmlToDownloads(context, fileName, kmlContent)
         if (saved) {
