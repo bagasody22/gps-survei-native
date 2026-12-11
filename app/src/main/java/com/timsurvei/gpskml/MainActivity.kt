@@ -71,6 +71,8 @@ import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -158,6 +160,83 @@ fun GpsTaggingKmlScreen() {
     val trackPoints = remember { mutableStateListOf<TrackPoint>() }
     val trackSegments = remember { mutableStateListOf<List<TrackPoint>>() }
     val taggedPoints = remember { mutableStateListOf<TaggedPoint>() }
+
+    val sessionPrefs = remember {
+        context.getSharedPreferences("gps_survey_session", Context.MODE_PRIVATE)
+    }
+    var sessionRestored by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val saved = sessionPrefs.getString("session_json", null)
+        if (!saved.isNullOrBlank()) {
+            runCatching {
+                val root = JSONObject(saved)
+                val segmentsJson = root.optJSONArray("segments") ?: JSONArray()
+                for (i in 0 until segmentsJson.length()) {
+                    val segmentJson = segmentsJson.optJSONArray(i) ?: JSONArray()
+                    val segment = buildList {
+                        for (j in 0 until segmentJson.length()) {
+                            val p = segmentJson.optJSONObject(j) ?: continue
+                            add(TrackPoint(p.optDouble("lat"), p.optDouble("lon"), p.optDouble("alt")))
+                        }
+                    }
+                    if (segment.isNotEmpty()) trackSegments.add(segment)
+                }
+                trackPoints.addAll(trackSegments.flatten())
+
+                val tagsJson = root.optJSONArray("tags") ?: JSONArray()
+                for (i in 0 until tagsJson.length()) {
+                    val p = tagsJson.optJSONObject(i) ?: continue
+                    taggedPoints.add(
+                        TaggedPoint(
+                            name = p.optString("name"),
+                            category = p.optString("category"),
+                            note = p.optString("note"),
+                            latitude = p.optDouble("lat"),
+                            longitude = p.optDouble("lon"),
+                            altitude = p.optDouble("alt"),
+                            timestamp = p.optString("timestamp")
+                        )
+                    )
+                }
+                totalPathMeters = root.optDouble("distance", 0.0)
+            }.onFailure {
+                Toast.makeText(context, "Data sesi tersimpan tidak dapat dibaca; data lama dipertahankan.", Toast.LENGTH_LONG).show()
+            }
+        }
+        sessionRestored = true
+    }
+
+    LaunchedEffect(trackSegments.size, trackPoints.size, taggedPoints.size, totalPathMeters, sessionRestored) {
+        if (sessionRestored) {
+            val root = JSONObject()
+            val segmentsJson = JSONArray()
+            trackSegments.forEach { segment ->
+                val segmentJson = JSONArray()
+                segment.forEach { p ->
+                    segmentJson.put(JSONObject().put("lat", p.latitude).put("lon", p.longitude).put("alt", p.altitude))
+                }
+                segmentsJson.put(segmentJson)
+            }
+            val tagsJson = JSONArray()
+            taggedPoints.forEach { p ->
+                tagsJson.put(
+                    JSONObject()
+                        .put("name", p.name)
+                        .put("category", p.category)
+                        .put("note", p.note)
+                        .put("lat", p.latitude)
+                        .put("lon", p.longitude)
+                        .put("alt", p.altitude)
+                        .put("timestamp", p.timestamp)
+                )
+            }
+            root.put("segments", segmentsJson)
+            root.put("tags", tagsJson)
+            root.put("distance", totalPathMeters)
+            sessionPrefs.edit().putString("session_json", root.toString()).apply()
+        }
+    }
 
     var hasLocationPermission by remember {
         mutableStateOf(
