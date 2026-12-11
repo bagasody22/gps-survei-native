@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -162,7 +163,11 @@ fun GpsTaggingKmlScreen() {
             ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
+            ) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
         )
     }
 
@@ -178,13 +183,18 @@ fun GpsTaggingKmlScreen() {
         }
     }
 
+    fun isRecentEnough(loc: Location, maxAgeMillis: Long = 15_000L): Boolean {
+        val ageNanos = SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos
+        return ageNanos >= 0L && ageNanos <= maxAgeMillis * 1_000_000L
+    }
+
     fun isAccurateEnough(loc: Location): Boolean {
-        return !loc.hasAccuracy() || loc.accuracy <= 25.0f
+        return loc.hasAccuracy() && loc.accuracy <= 25.0f
     }
 
     fun appendTrackPointIfValid(loc: Location, minMeters: Double) {
         if (!isTracking || isLineLocked) return
-        if (!isAccurateEnough(loc)) return
+        if (!isRecentEnough(loc) || !isAccurateEnough(loc)) return
         if (loc.latitude == 0.0 && loc.longitude == 0.0) return
 
         val alt = if (loc.hasAltitude()) loc.altitude else 0.0
@@ -206,6 +216,7 @@ fun GpsTaggingKmlScreen() {
         object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
+                if (!isRecentEnough(loc)) return
                 currentLocation = loc
                 isRefreshingGps = false
                 if (isTracking && !isLineLocked) {
@@ -224,7 +235,7 @@ fun GpsTaggingKmlScreen() {
                 .build()
             fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
             fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                if (loc != null) {
+                if (loc != null && isRecentEnough(loc)) {
                     if (currentLocation == null || (loc.hasAccuracy() && loc.accuracy <= (currentLocation?.accuracy ?: Float.MAX_VALUE))) {
                         currentLocation = loc
                     }
@@ -306,7 +317,7 @@ fun GpsTaggingKmlScreen() {
         Toast.makeText(context, "Mengambil posisi GPS terbaru...", Toast.LENGTH_SHORT).show()
         fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
             .addOnSuccessListener { loc ->
-                if (loc != null) {
+                if (loc != null && isRecentEnough(loc)) {
                     currentLocation = loc
                     if (isTracking && !isLineLocked) {
                         appendTrackPointIfValid(loc, minMeters = 2.5)
@@ -367,10 +378,11 @@ fun GpsTaggingKmlScreen() {
         }
 
         isTaggingPressed = true
-        val screenLoc = currentLocation
+        val screenLoc = currentLocation?.takeIf { isRecentEnough(it) }
 
         fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-            .addOnSuccessListener { freshLoc ->
+            .addOnSuccessListener { resultLoc ->
+                val freshLoc = resultLoc?.takeIf { isRecentEnough(it) }
                 val chosenLoc: Location? = when {
                     freshLoc == null -> screenLoc
                     screenLoc == null -> freshLoc
