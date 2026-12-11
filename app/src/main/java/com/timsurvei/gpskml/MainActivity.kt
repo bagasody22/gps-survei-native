@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -70,6 +71,8 @@ import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -136,6 +139,8 @@ fun GpsTaggingKmlScreen() {
     var isSavingKml by remember { mutableStateOf(false) }
     var isTaggingPressed by remember { mutableStateOf(false) }
     var showSavedBadge by remember { mutableStateOf(false) }
+    var pendingKmlFileName by remember { mutableStateOf<String?>(null) }
+    var pendingKmlContent by remember { mutableStateOf<String?>(null) }
 
     var kmlFileName by remember { mutableStateOf("") }
     var tagName by remember { mutableStateOf("") }
@@ -155,14 +160,96 @@ fun GpsTaggingKmlScreen() {
     var totalPathMeters by remember { mutableStateOf(0.0) }
 
     val trackPoints = remember { mutableStateListOf<TrackPoint>() }
+    val trackSegments = remember { mutableStateListOf<List<TrackPoint>>() }
     val taggedPoints = remember { mutableStateListOf<TaggedPoint>() }
+
+    val sessionPrefs = remember {
+        context.getSharedPreferences("gps_survey_session", Context.MODE_PRIVATE)
+    }
+    var sessionRestored by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val saved = sessionPrefs.getString("session_json", null)
+        if (!saved.isNullOrBlank()) {
+            runCatching {
+                val root = JSONObject(saved)
+                val segmentsJson = root.optJSONArray("segments") ?: JSONArray()
+                for (i in 0 until segmentsJson.length()) {
+                    val segmentJson = segmentsJson.optJSONArray(i) ?: JSONArray()
+                    val segment = buildList {
+                        for (j in 0 until segmentJson.length()) {
+                            val p = segmentJson.optJSONObject(j) ?: continue
+                            add(TrackPoint(p.optDouble("lat"), p.optDouble("lon"), p.optDouble("alt")))
+                        }
+                    }
+                    if (segment.isNotEmpty()) trackSegments.add(segment)
+                }
+                trackPoints.addAll(trackSegments.flatten())
+
+                val tagsJson = root.optJSONArray("tags") ?: JSONArray()
+                for (i in 0 until tagsJson.length()) {
+                    val p = tagsJson.optJSONObject(i) ?: continue
+                    taggedPoints.add(
+                        TaggedPoint(
+                            name = p.optString("name"),
+                            category = p.optString("category"),
+                            note = p.optString("note"),
+                            latitude = p.optDouble("lat"),
+                            longitude = p.optDouble("lon"),
+                            altitude = p.optDouble("alt"),
+                            timestamp = p.optString("timestamp")
+                        )
+                    )
+                }
+                totalPathMeters = root.optDouble("distance", 0.0)
+            }.onFailure {
+                Toast.makeText(context, "Data sesi tersimpan tidak dapat dibaca; data lama dipertahankan.", Toast.LENGTH_LONG).show()
+            }
+        }
+        sessionRestored = true
+    }
+
+    LaunchedEffect(trackSegments.size, trackPoints.size, taggedPoints.size, totalPathMeters, sessionRestored) {
+        if (sessionRestored) {
+            val root = JSONObject()
+            val segmentsJson = JSONArray()
+            trackSegments.forEach { segment ->
+                val segmentJson = JSONArray()
+                segment.forEach { p ->
+                    segmentJson.put(JSONObject().put("lat", p.latitude).put("lon", p.longitude).put("alt", p.altitude))
+                }
+                segmentsJson.put(segmentJson)
+            }
+            val tagsJson = JSONArray()
+            taggedPoints.forEach { p ->
+                tagsJson.put(
+                    JSONObject()
+                        .put("name", p.name)
+                        .put("category", p.category)
+                        .put("note", p.note)
+                        .put("lat", p.latitude)
+                        .put("lon", p.longitude)
+                        .put("alt", p.altitude)
+                        .put("timestamp", p.timestamp)
+                )
+            }
+            root.put("segments", segmentsJson)
+            root.put("tags", tagsJson)
+            root.put("distance", totalPathMeters)
+            sessionPrefs.edit().putString("session_json", root.toString()).apply()
+        }
+    }
 
     var hasLocationPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
+            ) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
         )
     }
 
@@ -178,25 +265,36 @@ fun GpsTaggingKmlScreen() {
         }
     }
 
+    fun isRecentEnough(loc: Location, maxAgeMillis: Long = 15_000L): Boolean {
+        val ageNanos = SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos
+        return ageNanos >= 0L && ageNanos <= maxAgeMillis * 1_000_000L
+    }
+
     fun isAccurateEnough(loc: Location): Boolean {
-        return !loc.hasAccuracy() || loc.accuracy <= 25.0f
+        return loc.hasAccuracy() && loc.accuracy <= 25.0f
     }
 
     fun appendTrackPointIfValid(loc: Location, minMeters: Double) {
         if (!isTracking || isLineLocked) return
-        if (!isAccurateEnough(loc)) return
+        if (!isRecentEnough(loc) || !isAccurateEnough(loc)) return
         if (loc.latitude == 0.0 && loc.longitude == 0.0) return
 
         val alt = if (loc.hasAltitude()) loc.altitude else 0.0
         val prev = lastTrackLocation
         if (prev == null) {
-            trackPoints.add(TrackPoint(loc.latitude, loc.longitude, alt))
+            val point = TrackPoint(loc.latitude, loc.longitude, alt)
+            trackPoints.add(point)
+            trackSegments.add(listOf(point))
             lastTrackLocation = loc
         } else {
             val dist = loc.distanceTo(prev).toDouble()
             if (dist in minMeters..150.0) {
                 totalPathMeters += dist
-                trackPoints.add(TrackPoint(loc.latitude, loc.longitude, alt))
+                val point = TrackPoint(loc.latitude, loc.longitude, alt)
+                trackPoints.add(point)
+                val lastIndex = trackSegments.lastIndex
+                if (lastIndex >= 0) trackSegments[lastIndex] = trackSegments[lastIndex] + point
+                else trackSegments.add(listOf(point))
                 lastTrackLocation = loc
             }
         }
@@ -206,6 +304,7 @@ fun GpsTaggingKmlScreen() {
         object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
+                if (!isRecentEnough(loc)) return
                 currentLocation = loc
                 isRefreshingGps = false
                 if (isTracking && !isLineLocked) {
@@ -224,7 +323,7 @@ fun GpsTaggingKmlScreen() {
                 .build()
             fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
             fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                if (loc != null) {
+                if (loc != null && isRecentEnough(loc)) {
                     if (currentLocation == null || (loc.hasAccuracy() && loc.accuracy <= (currentLocation?.accuracy ?: Float.MAX_VALUE))) {
                         currentLocation = loc
                     }
@@ -254,6 +353,33 @@ fun GpsTaggingKmlScreen() {
         } else {
             Toast.makeText(context, "Izin lokasi diperlukan untuk survei GPS", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val fileName = pendingKmlFileName
+        val content = pendingKmlContent
+        pendingKmlFileName = null
+        pendingKmlContent = null
+        if (granted && fileName != null && content != null) {
+            val saved = saveKmlToDownloads(context, fileName, content)
+            if (saved) {
+                taggedPoints.clear()
+                trackPoints.clear()
+                trackSegments.clear()
+                lastTrackLocation = null
+                totalPathMeters = 0.0
+                isLineLocked = false
+                showSavedBadge = true
+                Toast.makeText(context, "Tersimpan di Download/$fileName", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(context, "Gagal menyimpan file KML", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(context, "Izin penyimpanan diperlukan untuk menyimpan KML di Android 6–9", Toast.LENGTH_LONG).show()
+        }
+        isSavingKml = false
     }
 
     fun buildAutoTagName(category: String): String {
@@ -306,13 +432,15 @@ fun GpsTaggingKmlScreen() {
         Toast.makeText(context, "Mengambil posisi GPS terbaru...", Toast.LENGTH_SHORT).show()
         fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
             .addOnSuccessListener { loc ->
-                if (loc != null) {
+                if (loc != null && isRecentEnough(loc)) {
                     currentLocation = loc
                     if (isTracking && !isLineLocked) {
                         appendTrackPointIfValid(loc, minMeters = 2.5)
                     }
                     val accText = if (loc.hasAccuracy()) String.format(Locale.US, "±%.1f m", loc.accuracy) else "-"
                     Toast.makeText(context, "Posisi diperbarui (Akurasi $accText)", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Belum ada posisi GPS terbaru. Coba lagi di area terbuka.", Toast.LENGTH_SHORT).show()
                 }
                 isRefreshingGps = false
             }
@@ -367,10 +495,11 @@ fun GpsTaggingKmlScreen() {
         }
 
         isTaggingPressed = true
-        val screenLoc = currentLocation
+        val screenLoc = currentLocation?.takeIf { isRecentEnough(it) }
 
         fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-            .addOnSuccessListener { freshLoc ->
+            .addOnSuccessListener { resultLoc ->
+                val freshLoc = resultLoc?.takeIf { isRecentEnough(it) }
                 val chosenLoc: Location? = when {
                     freshLoc == null -> screenLoc
                     screenLoc == null -> freshLoc
@@ -419,6 +548,7 @@ fun GpsTaggingKmlScreen() {
     fun clearSessionData() {
         taggedPoints.clear()
         trackPoints.clear()
+        trackSegments.clear()
         lastTrackLocation = null
         totalPathMeters = 0.0
         isLineLocked = false
@@ -455,8 +585,17 @@ fun GpsTaggingKmlScreen() {
         val kmlContent = buildKml22(
             title = safeBase,
             taggedPoints = taggedPoints.toList(),
-            trackPoints = trackPoints.toList()
+            trackSegments = trackSegments.toList()
         )
+
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.M until Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingKmlFileName = fileName
+            pendingKmlContent = kmlContent
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
 
         val saved = saveKmlToDownloads(context, fileName, kmlContent)
         if (saved) {
@@ -513,7 +652,11 @@ fun GpsTaggingKmlScreen() {
                     Button(
                         onClick = {
                             clearInputFocusAndKeyboard()
-                            if (canOperate) isLineLocked = !isLineLocked
+                            if (canOperate) {
+                                isLineLocked = !isLineLocked
+                                // Force a new path segment after unlocking so the paused movement is never connected.
+                                lastTrackLocation = null
+                            }
                         },
                         enabled = canOperate,
                         colors = ButtonDefaults.buttonColors(
@@ -1058,7 +1201,7 @@ private fun categoryStyleId(category: String): String {
 private fun buildKml22(
     title: String,
     taggedPoints: List<TaggedPoint>,
-    trackPoints: List<TrackPoint>
+    trackSegments: List<List<TrackPoint>>
 ): String {
     val safeTitle = escapeXml(title)
 
@@ -1088,32 +1231,29 @@ private fun buildKml22(
         }
     }.trim()
 
-    val validTrackPoints = trackPoints.filter {
-        !(it.latitude == 0.0 && it.longitude == 0.0)
-    }
-
-    val lineCoords = validTrackPoints.joinToString(" ") { pt ->
-        "${pt.longitude},${pt.latitude},${pt.altitude}"
-    }
-
-    val trackPlacemark = if (validTrackPoints.size >= 2) {
+    val trackPlacemarks = trackSegments.mapIndexedNotNull { index, segment ->
+        val validPoints = segment.filter {
+            !(it.latitude == 0.0 && it.longitude == 0.0)
+        }
+        if (validPoints.size < 2) return@mapIndexedNotNull null
+        val coordinates = validPoints.joinToString(" ") { pt ->
+            "${pt.longitude},${pt.latitude},${pt.altitude}"
+        }
         """
         <Placemark>
-          <name>Jalur $safeTitle</name>
+          <name>Jalur $safeTitle - Segmen ${index + 1}</name>
           <styleUrl>#trackLine</styleUrl>
           <LineString>
             <tessellate>1</tessellate>
-            <coordinates>$lineCoords</coordinates>
+            <coordinates>$coordinates</coordinates>
           </LineString>
         </Placemark>
         """.trimIndent()
-    } else {
-        ""
-    }
+    }.joinToString("\n")
 
     val bodyContent = listOfNotNull(
         tagPlacemarks.takeIf { it.isNotEmpty() },
-        trackPlacemark.takeIf { it.isNotEmpty() }
+        trackPlacemarks.takeIf { it.isNotEmpty() }
     ).joinToString("\n")
 
     return """<?xml version="1.0" encoding="UTF-8"?>
